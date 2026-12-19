@@ -17,6 +17,21 @@ def parse_bool(v: str) -> bool:
     return str(v).strip().lower() in {"1", "true", "yes", "y"}
 
 
+def align_actor(rgba: Image.Image, canvas_w: int = 720, canvas_h: int = 960, foot_y: int = 945, fit_frac: float = 0.92) -> Image.Image:
+    arr = np.array(rgba)
+    ys, xs = np.where(arr[:, :, 3] > 12)
+    if len(xs) == 0:
+        raise ValueError("Empty alpha mask for actor!")
+    crop = rgba.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+    scale = min((canvas_w * fit_frac) / crop.width, (canvas_h * fit_frac) / crop.height)
+    nw = max(1, int(round(crop.width * scale)))
+    nh = max(1, int(round(crop.height * scale)))
+    resized = crop.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    canvas.paste(resized, ((canvas_w - nw) // 2, foot_y - nh), resized)
+    return canvas
+
+
 def crop_pad(rgba: Image.Image, pad: int = 16, max_dim: int = 960) -> Image.Image:
     arr = np.array(rgba)
     ys, xs = np.where(arr[:, :, 3] > 12)
@@ -41,7 +56,7 @@ def alpha_stats(rgba: Image.Image):
     return round(float(mid.sum()) / max(1, int(fg.sum())) * 100.0, 2), int(np.median(a[fg]))
 
 
-def make_checkerboard(w: int, h: int, sq: int = 22, c1=(24, 27, 34), c2=(38, 42, 52)) -> Image.Image:
+def make_checkerboard(w: int, h: int, sq: int = 20, c1=(24, 27, 34), c2=(38, 42, 52)) -> Image.Image:
     yy = np.arange(h)[:, None] // sq
     xx = np.arange(w)[None, :] // sq
     mask = ((xx + yy) % 2) == 0
@@ -51,7 +66,7 @@ def make_checkerboard(w: int, h: int, sq: int = 22, c1=(24, 27, 34), c2=(38, 42,
     return Image.fromarray(arr, mode="RGB")
 
 
-def load_font(size: int = 15):
+def load_font(size: int = 14):
     for c in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -61,31 +76,26 @@ def load_font(size: int = 15):
     return ImageFont.load_default()
 
 
-def build_qa_preview(results, out_path: Path, model: str, peak_rss_mb: float):
-    cols = min(3, max(1, len(results)))
-    rows = (len(results) + cols - 1) // cols
-    tile_w = 992 if len(results) == 1 else 460
-    tile_h = 440
-    title_h = 40
-    pad = 16
+def build_qa_sheet(items, out_path: Path, cols: int, tile_w: int = 360, tile_h: int = 400, title_h: int = 34):
+    if not items:
+        return
+    rows = (len(items) + cols - 1) // cols
+    pad = 12
     sheet = Image.new("RGB", (cols * tile_w + (cols + 1) * pad, rows * (tile_h + title_h) + (rows + 1) * pad), (14, 16, 20))
     draw = ImageDraw.Draw(sheet)
-    font = load_font(15)
+    font = load_font(13)
 
-    for idx, r in enumerate(results):
+    for idx, r in enumerate(items):
         row, col = divmod(idx, cols)
         x = pad + col * (tile_w + pad)
         y = pad + row * (tile_h + title_h + pad)
         draw.rectangle([x, y, x + tile_w, y + title_h], fill=(28, 32, 42))
-        label = (
-            f"{r['file']}  |  {model}  |  infer={r['infer_seconds']}s  |  "
-            f"peak={peak_rss_mb:.0f} MB  |  mid_alpha={r['mid_alpha_pct']}%  med_fg={r['med_fg']}"
-        )
-        draw.text((x + 12, y + 11), label[:110], fill=(235, 240, 248), font=font)
-        checker = make_checkerboard(tile_w, tile_h, sq=22)
+        label = f"{Path(r['rel_path']).stem[:24]} ({r['infer_seconds']}s | m={r['mid_alpha_pct']}%)"
+        draw.text((x + 8, y + 9), label, fill=(235, 240, 248), font=font)
+        checker = make_checkerboard(tile_w, tile_h, sq=20)
         with Image.open(r["output_path"]) as im:
             rgba = im.convert("RGBA")
-            scale = min((tile_w - 24) / rgba.width, (tile_h - 24) / rgba.height)
+            scale = min((tile_w - 20) / rgba.width, (tile_h - 20) / rgba.height)
             nw = max(1, int(round(rgba.width * scale)))
             nh = max(1, int(round(rgba.height * scale)))
             thumb = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
@@ -93,7 +103,7 @@ def build_qa_preview(results, out_path: Path, model: str, peak_rss_mb: float):
         sheet.paste(checker, (x, y + title_h))
         draw.rectangle([x, y, x + tile_w, y + title_h + tile_h], outline=(62, 70, 88), width=1)
 
-    sheet.save(out_path, "JPEG", quality=93)
+    sheet.save(out_path, "JPEG", quality=92)
 
 
 def main():
@@ -111,18 +121,25 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     decontam = parse_bool(args.decontaminate)
 
-    files = sorted(p for p in in_dir.iterdir() if p.is_file() and p.suffix.lower() in EXTS)
+    files = sorted(
+        p for p in in_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in EXTS
+    )
     if not files:
         raise SystemExit(f"No images found in {in_dir}")
 
     t0 = time.time()
-    print(f"Loading model '{args.model}' (decontaminate={decontam})...", flush=True)
+    print(f"Found {len(files)} images. Loading model '{args.model}' (decontaminate={decontam})...", flush=True)
     session = rembg.new_session(args.model)
     load_seconds = round(time.time() - t0, 2)
     print(f"Loaded in {load_seconds}s", flush=True)
 
     results = []
     for idx, src in enumerate(files, 1):
+        rel = src.relative_to(in_dir)
+        top_folder = rel.parts[0].lower() if len(rel.parts) > 1 else "props"
+        is_actor = top_folder in {"host", "actors"}
+
         ts = time.time()
         with Image.open(src) as im:
             im_rgb = im.convert("RGB")
@@ -130,19 +147,30 @@ def main():
         infer_seconds = round(time.time() - ts, 2)
         if not isinstance(raw_rgba, Image.Image):
             raw_rgba = Image.fromarray(raw_rgba)
-        out_im = crop_pad(raw_rgba.convert("RGBA"), pad=args.pad, max_dim=args.max_dim)
-        dst = out_dir / f"{src.stem}.png"
+        raw_rgba = raw_rgba.convert("RGBA")
+
+        if is_actor:
+            out_im = align_actor(raw_rgba, canvas_w=720, canvas_h=960, foot_y=945, fit_frac=0.92)
+        else:
+            out_im = crop_pad(raw_rgba, pad=args.pad, max_dim=args.max_dim)
+
+        dst_rel = rel.with_suffix(".png")
+        dst = out_dir / dst_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
         out_im.save(dst, "PNG")
+
         mid_pct, med_fg = alpha_stats(out_im)
         peak_rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
         print(
-            f"[{idx}/{len(files)}] {dst.name}: size={out_im.size}, infer={infer_seconds}s, "
-            f"mid_alpha={mid_pct}%, med_fg={med_fg}, peak_rss={peak_rss_mb} MB",
+            f"[{idx}/{len(files)}] {dst_rel}: kind={'actor' if is_actor else 'prop'}, size={out_im.size}, "
+            f"infer={infer_seconds}s, mid_alpha={mid_pct}%, med_fg={med_fg}, peak_rss={peak_rss_mb} MB",
             flush=True,
         )
         results.append(
             {
                 "file": dst.name,
+                "rel_path": str(dst_rel),
+                "kind": "actor" if is_actor else "prop",
                 "output_path": str(dst),
                 "size": list(out_im.size),
                 "infer_seconds": infer_seconds,
@@ -159,13 +187,19 @@ def main():
         "model": args.model,
         "decontaminate": decontam,
         "load_seconds": load_seconds,
+        "total_images": len(results),
         "peak_rss_mb": peak_rss_mb,
         "images": [{k: v for k, v in r.items() if k != "output_path"} for r in results],
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    build_qa_preview(results, out_dir / "qa_preview.jpg", args.model, peak_rss_mb)
-    print(f"Metrics saved: {out_dir / 'metrics.json'}", flush=True)
-    print(f"QA preview saved: {out_dir / 'qa_preview.jpg'}", flush=True)
+
+    actors_r = [r for r in results if r["kind"] == "actor"]
+    props_r = [r for r in results if r["kind"] == "prop"]
+    if actors_r:
+        build_qa_sheet(actors_r, out_dir / "qa_actors.jpg", cols=5, tile_w=360, tile_h=480)
+    if props_r:
+        build_qa_sheet(props_r, out_dir / "qa_props.jpg", cols=4, tile_w=380, tile_h=380)
+    print(f"Done. Metrics saved: {out_dir / 'metrics.json'}", flush=True)
 
 
 if __name__ == "__main__":
