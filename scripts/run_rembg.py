@@ -51,8 +51,8 @@ def crop_pad(rgba: Image.Image, pad: int = 16, max_dim: int = 960) -> Image.Imag
 
 def alpha_stats(rgba: Image.Image):
     a = np.array(rgba.convert("RGBA"))[:, :, 3]
-    fg = a > 12
-    mid = (a >= 30) & (a <= 220)
+    fg = a >= 16
+    mid = (a >= 16) & (a <= 239)
     return round(float(mid.sum()) / max(1, int(fg.sum())) * 100.0, 2), int(np.median(a[fg]))
 
 
@@ -150,7 +150,10 @@ def main():
         raw_rgba = raw_rgba.convert("RGBA")
 
         if is_actor:
-            out_im = align_actor(raw_rgba, canvas_w=720, canvas_h=960, foot_y=945, fit_frac=0.92)
+            if (raw_rgba.height / max(1, raw_rgba.width)) > 1.45:
+                out_im = align_actor(raw_rgba, canvas_w=760, canvas_h=1350, foot_y=1295, fit_frac=0.92)
+            else:
+                out_im = align_actor(raw_rgba, canvas_w=720, canvas_h=960, foot_y=945, fit_frac=0.92)
         else:
             out_im = crop_pad(raw_rgba, pad=args.pad, max_dim=args.max_dim)
 
